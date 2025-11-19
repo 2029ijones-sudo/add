@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Open City Prototype — Drive & Shoot Demo</title>
+<style>
+  html,body { height:100%; margin:0; background:#111; color:#ddd; font-family:Segoe UI,Roboto,Arial;}
+  #ui { position:absolute; left:8px; top:8px; z-index:20; background:rgba(0,0,0,0.5); padding:8px; border-radius:6px;}
+  canvas { display:block; margin:0 auto; background:#7aaaff; image-rendering:crisp-edges;}
+  #legend { font-size:13px; }
+  #fps { font-family:monospace; margin-left:8px;}
+  #instructions { font-size:13px; color:#cfcfcf; margin-top:6px;}
+</style>
+</head>
+<body>
+<div id="ui">
+  <b>Open City Prototype</b><span id="fps"></span>
+  <div id="legend">
+    WASD = move (on-foot) • Mouse = aim • Click = shoot • E = enter/exit car • Space = handbrake • M = toggle minimap
+  </div>
+  <div id="instructions">Save as <code>index.html</code> and open in browser.</div>
+</div>
+<canvas id="game" width="1200" height="800"></canvas>
+
+<script>
+/*
+Open City Prototype
+ - Procedural city generator (roads + blocks)
+ - Player can walk, drive, shoot
+ - Cars (NPC) drive along roads using A* pathfinding
+ - Minimap and collision basics
+This is a simplified demo — meant as a foundation you can expand.
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d', { alpha: false });
+const W = canvas.width, H = canvas.height;
+
+let showMinimap = true;
+document.addEventListener('keydown', (e)=>{ if(e.key==='m' || e.key==='M') showMinimap = !showMinimap; });
+
+// === CONFIG ===
+const TILE = 24;                      // tile size in px
+const MAP_W = 80;                     // tiles
+const MAP_H = 50;
+const VIEW_MARGIN = 200;
+const NUM_NPCS = 28;
+const MAX_SPEED_CAR = 2.8;
+const MAX_SPEED_PLAYER = 2.0;
+
+// === GAME MAP (grid-based) ===
+const map = { w: MAP_W, h: MAP_H, tileSize: TILE, tiles: [] };
+
+// tile types: 0 = block (building), 1 = road
+for(let y=0;y<map.h;y++){
+  map.tiles[y]=new Array(map.w).fill(0);
+}
+
+// Procedural road generator: generate grid-like roads with randomness
+function generateCity(){
+  // base spacing
+  const mainSpacingX = 6 + Math.round(Math.random()*4); // vertical roads spacing in tiles
+  const mainSpacingY = 6 + Math.round(Math.random()*4); // horizontal roads
+  const jitter = 1;
+  // make vertical roads
+  for(let x=0;x<map.w;x++){
+    if( (x % mainSpacingX) === 0 || (Math.random()<0.02) ){
+      for(let y=0;y<map.h;y++){
+        // sometimes break roads to create blocks
+        if(Math.random() < 0.02 && y > map.h*0.1 && y < map.h*0.9) continue;
+        map.tiles[y][x] = 1;
+        // widen road occasionally
+        if(Math.random()<0.25){
+          if(x+1<map.w) map.tiles[y][x+1] = 1;
+          if(x-1>=0)   map.tiles[y][x-1] = 1;
+        }
+      }
+    }
+  }
+  // make horizontal roads
+  for(let y=0;y<map.h;y++){
+    if( (y % mainSpacingY) === 0 || (Math.random()<0.02) ){
+      for(let x=0;x<map.w;x++){
+        if(Math.random() < 0.02 && x > map.w*0.1 && x < map.w*0.9) continue;
+        map.tiles[y][x] = 1;
+        if(Math.random()<0.25){
+          if(y+1<map.h) map.tiles[y+1][x] = 1;
+          if(y-1>=0)    map.tiles[y-1][x] = 1;
+        }
+      }
+    }
+  }
+  // carve additional random lanes
+  for(let i=0;i<map.w*map.h*0.01;i++){
+    const rx = Math.floor(Math.random()*map.w);
+    const ry = Math.floor(Math.random()*map.h);
+    map.tiles[ry][rx] = 1;
+  }
+
+  // ensure edges are roads
+  for(let x=0;x<map.w;x++){ map.tiles[0][x]=1; map.tiles[map.h-1][x]=1; }
+  for(let y=0;y<map.h;y++){ map.tiles[y][0]=1; map.tiles[y][map.w-1]=1; }
+}
+
+generateCity();
+
+// Helper: convert tile coords <-> world px
+function tileToWorld(tx,ty){ return { x: tx*TILE + TILE/2, y: ty*TILE + TILE/2 }; }
+function worldToTile(wx,wy){ return { tx: Math.floor(wx/TILE), ty: Math.floor(wy/TILE) }; }
+
+// Build road graph cells for pathfinding (walkable for cars)
+const roadCells = [];
+for(let y=0;y<map.h;y++){
+  for(let x=0;x<map.w;x++){
+    if(map.tiles[y][x]===1){
+      roadCells.push({x,y});
+    }
+  }
+}
+// Index for quick lookup
+const isRoad = (tx,ty)=> (tx>=0 && ty>=0 && tx<map.w && ty<map.h && map.tiles[ty][tx]===1);
+
+// === A* Pathfinding on grid of road tiles ===
+function astar(start, goal){
+  // start & goal are {x:tx, y:ty}
+  if(!isRoad(goal.x, goal.y)) return null;
+  const key = (p)=> p.x + ',' + p.y;
+  const open = new Map();
+  const closed = new Set();
+  const g = new Map();
+  const f = new Map();
+  const parent = new Map();
+
+  open.set(key(start), start);
+  g.set(key(start), 0);
+  f.set(key(start), heuristic(start, goal));
+
+  while(open.size){
+    // get lowest f
+    let currentKey, current;
+    let bestF = Infinity;
+    for(const [k,v] of open){ const fv = f.get(k); if(fv < bestF){ bestF = fv; currentKey = k; current = v; } }
+    if(current.x===goal.x && current.y===goal.y) {
+      // reconstruct
+      const path=[];
+      let k = currentKey;
+      while(parent.has(k)){
+        const parts = k.split(',').map(Number);
+        path.push({x:parts[0], y:parts[1]});
+        k = parent.get(k);
+      }
+      path.push({x:start.x, y:start.y});
+      path.reverse();
+      return path;
+    }
+
+    open.delete(currentKey);
+    closed.add(currentKey);
+
+    const neighbors = [
+      {x:current.x+1, y:current.y},
+      {x:current.x-1, y:current.y},
+      {x:current.x, y:current.y+1},
+      {x:current.x, y:current.y-1}
+    ];
+    for(const nb of neighbors){
+      if(!isRoad(nb.x, nb.y)) continue;
+      const nk = key(nb);
+      if(closed.has(nk)) continue;
+      const tentativeG = g.get(currentKey) + 1;
+      if(!open.has(nk) || tentativeG < (g.get(nk) || Infinity)){
+        parent.set(nk, currentKey);
+        g.set(nk, tentativeG);
+        f.set(nk, tentativeG + heuristic(nb, goal));
+        open.set(nk, nb);
+      }
+    }
+  }
+  return null;
+}
+function heuristic(a,b){ return Math.abs(a.x-b.x) + Math.abs(a.y-b.y); }
+
+// === ENTITIES ===
+class Entity {
+  constructor(x,y){
+    this.x = x; this.y = y; this.vx = 0; this.vy = 0;
+    this.radius = 10;
+    this.hp = 10;
+  }
+  distanceTo(e){ const dx=e.x-this.x, dy=e.y-this.y; return Math.hypot(dx,dy); }
+}
+
+// Player (can walk or drive)
+class Player extends Entity {
+  constructor(x,y){ super(x,y); this.color='#ffdf6f'; this.speed = 0; this.inCar = null; this.angle = 0; this.ammo=80; }
+  update(dt){ if(this.inCar){ /* position follows car */ } else {
+      // simple movement controlled by keys
+      const accel = 0.18;
+      let ax=0, ay=0;
+      if(keys['w']) ay-=1;
+      if(keys['s']) ay+=1;
+      if(keys['a']) ax-=1;
+      if(keys['d']) ax+=1;
+      const len = Math.hypot(ax,ay);
+      if(len>0){
+        ax/=len; ay/=len;
+        this.vx += ax*accel;
+        this.vy += ay*accel;
+      }
+      // friction
+      this.vx *= 0.88; this.vy *= 0.88;
+      // clamp
+      const sp = Math.hypot(this.vx, this.vy);
+      if(sp > MAX_SPEED_PLAYER) { this.vx *= MAX_SPEED_PLAYER/sp; this.vy *= MAX_SPEED_PLAYER/sp; }
+      // collide with map blocks (simple tile blocking)
+      let nx = this.x + this.vx*dt;
+      let ny = this.y + this.vy*dt;
+      // tile-based collision check
+      const coll = tileCollision(nx, ny, this.radius);
+      if(!coll) { this.x = nx; this.y = ny; } else {
+        // try axis separation
+        if(!tileCollision(this.x + this.vx*dt, this.y, this.radius)) this.x += this.vx*dt;
+        else if(!tileCollision(this.x, this.y + this.vy*dt, this.radius)) this.y += this.vy*dt;
+        else { this.vx = 0; this.vy=0; }
+      }
+    }
+  }
+}
+
+// Car entity with path-following AI (or player control)
+class Car extends Entity {
+  constructor(x,y, color='#9dd') {
+    super(x,y);
+    this.color = color;
+    this.radius = 12;
+    this.angle = 0;
+    this.speed = 0;
+    this.maxSpeed = MAX_SPEED_CAR;
+    this.ai = true;
+    this.path = null;
+    this.pathIndex = 0;
+    this.targetTile = null;
+    this.handbrake=false;
+  }
+  update(dt){
+    if(this.ai){
+      if(!this.path || this.pathIndex>=this.path.length){
+        // pick new random destination on road
+        const dest = randomRoadTile();
+        const sTile = worldToTile(this.x, this.y);
+        const path = astar({x:sTile.tx, y:sTile.ty}, {x:dest.x, y:dest.y});
+        if(path) { this.path = path; this.pathIndex = 0; }
+      } else {
+        // follow path
+        const t = this.path[this.pathIndex];
+        const target = tileToWorld(t.x, t.y);
+        const dx = target.x - this.x, dy = target.y - this.y;
+        const dist = Math.hypot(dx,dy);
+        if(dist < 6) { this.pathIndex++; }
+        const desiredAngle = Math.atan2(dy,dx);
+        let da = normalizeAngle(desiredAngle - this.angle);
+        // steer small
+        this.angle += da * 0.06;
+        // accelerate toward target
+        const targetSpeed = this.handbrake ? 0 : this.maxSpeed*(0.7 + Math.random()*0.4);
+        this.speed += (targetSpeed - this.speed) * 0.04;
+        // apply velocity
+        this.vx = Math.cos(this.angle)*this.speed;
+        this.vy = Math.sin(this.angle)*this.speed;
+        // simple collision with buildings: try to slide
+        let nx = this.x + this.vx*dt;
+        let ny = this.y + this.vy*dt;
+        if(!tileCollision(nx, ny, this.radius)) { this.x=nx; this.y=ny; }
+        else { this.speed *= 0.4; this.vx *= 0.5; this.vy *= 0.5; this.x += this.vx*dt; this.y += this.vy*dt; }
+      }
+    } else {
+      // player-driven car uses input
+      // acceleration & steering
+      const accel = (keys['w']?0.06:0) - (keys['s']?0.04:0);
+      this.speed += accel * 1.0;
+      // handbrake
+      if(keys[' ']) this.speed *= 0.92;
+      // steering
+      if(keys['a']) this.angle -= 0.03 * Math.max(0.3,1 - Math.abs(this.speed)/this.maxSpeed);
+      if(keys['d']) this.angle += 0.03 * Math.max(0.3,1 - Math.abs(this.speed)/this.maxSpeed);
+      // clamp speed
+      this.speed = Math.max(-this.maxSpeed*0.6, Math.min(this.maxSpeed, this.speed));
+      this.vx = Math.cos(this.angle)*this.speed;
+      this.vy = Math.sin(this.angle)*this.speed;
+      // collision
+      let nx = this.x + this.vx*dt;
+      let ny = this.y + this.vy*dt;
+      if(!tileCollision(nx, ny, this.radius)) { this.x=nx; this.y=ny; }
+      else { this.speed *= 0.3; }
+    }
+  }
+}
+
+// bullets
+class Bullet {
+  constructor(x,y,ang,owner){
+    this.x = x; this.y = y; this.vx = Math.cos(ang)*14; this.vy = Math.sin(ang)*14;
+    this.life = 180; this.owner = owner; this.radius=3;
+  }
+  update(dt){
+    this.x += this.vx * (dt/16);
+    this.y += this.vy * (dt/16);
+    this.life -= 1;
+  }
+}
+
+// === Utility & helpers ===
+function normalizeAngle(a){
+  while(a>Math.PI) a-=Math.PI*2;
+  while(a<-Math.PI) a+=Math.PI*2;
+  return a;
+}
+
+function tileCollision(wx,wy,rad){
+  // check collision against any non-road tile (building). simple circle vs tile rectangle
+  const minTx = Math.floor((wx - rad)/TILE), maxTx = Math.floor((wx + rad)/TILE);
+  const minTy = Math.floor((wy - rad)/TILE), maxTy = Math.floor((wy + rad)/TILE);
+  for(let ty=minTy; ty<=maxTy; ty++){
+    for(let tx=minTx; tx<=maxTx; tx++){
+      if(tx<0||ty<0||tx>=map.w||ty>=map.h) continue;
+      if(map.tiles[ty][tx] === 0){
+        // building block rectangle
+        const rx = tx*TILE, ry = ty*TILE, rw = TILE, rh = TILE;
+        // nearest point on rect to circle
+        const nx = Math.max(rx, Math.min(wx, rx+rw));
+        const ny = Math.max(ry, Math.min(wy, ry+rh));
+        const ddx = nx - wx, ddy = ny - wy;
+        if(ddx*ddx + ddy*ddy < rad*rad) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function randomRoadTile(){
+  // pick a random road tile that's not too close to edges
+  for(let i=0;i<200;i++){
+    const rx = Math.floor(Math.random()*(map.w));
+    const ry = Math.floor(Math.random()*(map.h));
+    if(isRoad(rx,ry)) return {x:rx,y:ry};
+  }
+  // fallback: return map center
+  return {x: Math.floor(map.w/2), y: Math.floor(map.h/2)};
+}
+
+// === game state ===
+const playerStart = tileToWorld(Math.floor(map.w/2), Math.floor(map.h/2));
+const player = new Player(playerStart.x, playerStart.y);
+const cars = [];
+const npcs = [];
+const bullets = [];
+
+function spawnNPCs(){
+  for(let i=0;i<NUM_NPCS;i++){
+    const t = randomRoadTile();
+    const w = tileToWorld(t.x,t.y);
+    const c = new Car(w.x + (Math.random()-0.5)*12, w.y + (Math.random()-0.5)*12, '#b2e09b');
+    c.ai = true;
+    c.maxSpeed = 1.4 + Math.random()*1.6;
+    cars.push(c);
+    npcs.push(c);
+  }
+}
+spawnNPCs();
+
+// place a few player-usable cars
+for(let i=0;i<6;i++){
+  const t = randomRoadTile(); const w = tileToWorld(t.x,t.y);
+  const car = new Car(w.x + (Math.random()-0.5)*18, w.y + (Math.random()-0.5)*18, (i%2? '#ff8c8c':'#8cc8ff'));
+  car.ai = true;
+  car.maxSpeed = 2+Math.random()*1.6;
+  cars.push(car);
+}
+
+// === Input ===
+const keys = {};
+document.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; if(e.key==='e' || e.key==='E') toggleEnterExit(); if(e.key===' ') keys[' '] = true; });
+document.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; if(e.key===' ') keys[' '] = false; });
+
+let mouse = {x:0,y:0, down:false};
+canvas.addEventListener('mousemove', (e)=>{ const r = canvas.getBoundingClientRect(); mouse.x = e.clientX - r.left; mouse.y = e.clientY - r.top; });
+canvas.addEventListener('mousedown', (e)=>{ mouse.down = true; shoot(); });
+canvas.addEventListener('mouseup', ()=>{ mouse.down = false; });
+
+function worldFromScreen(sx,sy, cam){
+  return { x: cam.x - W/2 + sx, y: cam.y - H/2 + sy };
+}
+
+// Shooting
+function shoot(){
+  if(player.inCar){
+    // shooting from car still allowed
+  }
+  if(player.ammo <= 0) return;
+  player.ammo--;
+  // get world mouse pos
+  const cam = camera;
+  const wpos = worldFromScreen(mouse.x, mouse.y, cam);
+  const ang = Math.atan2(wpos.y - player.y, wpos.x - player.x);
+  bullets.push(new Bullet(player.x + Math.cos(ang)*16, player.y + Math.sin(ang)*16, ang, player));
+}
+
+// Enter/exit car
+function toggleEnterExit(){
+  if(player.inCar){
+    // exit
+    player.inCar.ai = true; // resume AI for now
+    player.x = player.inCar.x + Math.cos(player.inCar.angle)* (player.inCar.radius + 16);
+    player.y = player.inCar.y + Math.sin(player.inCar.angle)* (player.inCar.radius + 16);
+    player.inCar = null;
+    return;
+  }
+  // find nearest car within radius
+  let best = null; let bestD=Infinity;
+  for(const c of cars){
+    const d = Math.hypot(c.x-player.x, c.y-player.y);
+    if(d < 28 && d < bestD){ best = c; bestD = d; }
+  }
+  if(best){
+    player.inCar = best;
+    best.ai = false;
+    // link player to car
+    best.speed = 0;
+  }
+}
+
+// === Camera ===
+const camera = { x: player.x, y: player.y };
+
+// === Main loop ===
+let last = performance.now();
+let fpsCounter = 0, fpsTime = 0, fpsDisplay = 0;
+function loop(now){
+  const dt = Math.max(1, Math.min(32, now - last));
+  last = now;
+  update(dt);
+  render();
+  // fps
+  fpsTime += dt; fpsCounter++;
+  if(fpsTime > 500){
+    fpsDisplay = Math.round((fpsCounter/(fpsTime/1000)));
+    fpsCounter = 0; fpsTime = 0;
+    document.getElementById('fps').innerText = ` • FPS: ${fpsDisplay}`;
+  }
+  requestAnimationFrame(loop);
+}
+
+function update(dt){
+  // update player or player-in-car
+  if(player.inCar){
+    // player position follows car
+    player.inCar.update(dt);
+    player.x = player.inCar.x; player.y = player.inCar.y;
+    player.angle = player.inCar.angle;
+  } else {
+    player.update(dt);
+  }
+
+  // update NPC cars
+  for(const c of cars){
+    if(c !== player.inCar) c.update(dt);
+    // simple collision avoidance between cars
+    for(const c2 of cars){
+      if(c===c2) continue;
+      const dx = c2.x - c.x, dy = c2.y - c.y;
+      const d = Math.hypot(dx,dy);
+      if(d < c.radius + c2.radius + 4 && d>0){
+        const ux = dx/d, uy = dy/d;
+        c.x -= ux*0.5; c.y -= uy*0.5;
+      }
+    }
+  }
+
+  // bullets
+  for(let i=bullets.length-1;i>=0;i--){
+    const b = bullets[i]; b.update(dt);
+    // check collision with NPCs
+    for(const n of npcs){
+      if(n === player.inCar) continue;
+      const dd = Math.hypot(n.x-b.x, n.y-b.y);
+      if(dd < n.radius + b.radius){
+        n.hp -= 6;
+        bullets.splice(i,1);
+        break;
+      }
+    }
+    if(b && b.life <= 0) bullets.splice(i,1);
+    // bullet hitting building
+    if(b && tileCollision(b.x, b.y, b.radius)){ const idx = bullets.indexOf(b); if(idx>=0) bullets.splice(idx,1); }
+  }
+
+  // remove dead NPCs and respawn
+  for(let i=npcs.length-1;i>=0;i--){
+    if(npcs[i].hp <= 0){
+      const car = npcs[i];
+      const idx_c = cars.indexOf(car); if(idx_c>=0) cars.splice(idx_c,1);
+      npcs.splice(i,1);
+      // spawn replacement later
+      setTimeout(()=>{ const t = randomRoadTile(); const w = tileToWorld(t.x,t.y); const c = new Car(w.x, w.y, '#c0c0c0'); c.ai=true; cars.push(c); npcs.push(c); }, 1500);
+    }
+  }
+
+  // camera follows player (or car)
+  camera.x += (player.x - camera.x) * 0.15;
+  camera.y += (player.y - camera.y) * 0.15;
+}
+
+// --- rendering ---
+function render(){
+  // clear
+  ctx.fillStyle = '#7aaaff';
+  ctx.fillRect(0,0,W,H);
+
+  // compute view tile range
+  const left = Math.floor((camera.x - W/2)/TILE)-2, right = Math.floor((camera.x + W/2)/TILE)+2;
+  const top = Math.floor((camera.y - H/2)/TILE)-2, bottom = Math.floor((camera.y + H/2)/TILE)+2;
+
+  // draw map tiles (buildings / roads)
+  for(let ty = top; ty <= bottom; ty++){
+    for(let tx = left; tx <= right; tx++){
+      if(tx<0||ty<0||tx>=map.w||ty>=map.h) continue;
+      const sx = Math.round((tx*TILE) - camera.x + W/2);
+      const sy = Math.round((ty*TILE) - camera.y + H/2);
+      if(map.tiles[ty][tx]===1){
+        // road tile
+        ctx.fillStyle = '#333';
+        ctx.fillRect(sx, sy, TILE, TILE);
+        // lane markings horizontally if needed
+        if(Math.random() < 0.06){
+          ctx.fillStyle = 'rgba(255,255,255,0.08)';
+          ctx.fillRect(sx + TILE/2 - 1, sy+2, 2, TILE-4);
+        }
+      } else {
+        // building block
+        ctx.fillStyle = '#222';
+        ctx.fillRect(sx, sy, TILE, TILE);
+        // windows
+        if(Math.random()<0.6){
+          ctx.fillStyle = '#2b2b2b';
+          ctx.fillRect(sx+3, sy+3, TILE-6, TILE-6);
+          ctx.fillStyle = '#444';
+          for(let i=0;i<2;i++){
+            if(Math.random()<0.6){
+              const wx = sx + 4 + (i*6);
+              const wy = sy + 4 + (Math.random()*6|0);
+              ctx.fillRect(wx, wy, 3, 3);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // draw cars
+  for(const c of cars){
+    drawCar(c);
+  }
+
+  // draw player (if on foot)
+  if(!player.inCar){
+    ctx.save();
+    ctx.translate(Math.round(player.x - camera.x + W/2), Math.round(player.y - camera.y + H/2));
+    ctx.rotate(player.angle || 0);
+    // body
+    ctx.fillStyle = player.color;
+    ctx.beginPath(); ctx.arc(0,0,8,0,Math.PI*2); ctx.fill();
+    // gun direction indicator
+    const aimWorld = worldFromScreen(mouse.x, mouse.y, camera);
+    const a = Math.atan2(aimWorld.y - player.y, aimWorld.x - player.x);
+    ctx.rotate(a - (player.angle||0));
+    ctx.fillStyle = '#222';
+    ctx.fillRect(6,-3,10,6);
+    ctx.restore();
+  }
+
+  // draw bullets
+  for(const b of bullets){
+    ctx.fillStyle = '#ffd';
+    ctx.beginPath(); ctx.arc(Math.round(b.x - camera.x + W/2), Math.round(b.y - camera.y + H/2), b.radius, 0, Math.PI*2); ctx.fill();
+  }
+
+  // HUD: ammo, hp
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(10, H-60, 220, 50);
+  ctx.fillStyle = '#fff';
+  ctx.font = '14px monospace';
+  ctx.fillText(`HP: ${Math.max(0, Math.round(player.hp))}`, 18, H-38);
+  ctx.fillText(`Ammo: ${player.ammo}`, 18, H-20);
+  ctx.fillText(`Cars: ${cars.length} NPCs: ${npcs.length}`, 110, H-20);
+
+  // minimap
+  if(showMinimap){
+    const mmW = 230, mmH = Math.round(mmW * (map.h/map.w));
+    const mmX = W - mmW - 12, mmY = 12;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(mmX-4, mmY-4, mmW+8, mmH+8);
+    // map scaled
+    const sx = mmW / map.w, sy = mmH / map.h;
+    // draw tiles small
+    for(let y=0;y<map.h;y++){
+      for(let x=0;x<map.w;x++){
+        if(map.tiles[y][x]===1) ctx.fillStyle='#444'; else ctx.fillStyle='#111';
+        ctx.fillRect(mmX + x*sx, mmY + y*sy, sx+0.2, sy+0.2);
+      }
+    }
+    // draw cars as dots
+    for(const c of cars){
+      ctx.fillStyle = c === player.inCar ? '#ff0' : '#0f0';
+      ctx.fillRect(mmX + (c.x/TILE)*sx - 1, mmY + (c.y/TILE)*sy - 1, 2, 2);
+    }
+    // player
+    ctx.fillStyle = '#f0f';
+    ctx.fillRect(mmX + (player.x/TILE)*sx - 1.5, mmY + (player.y/TILE)*sy - 1.5, 3, 3);
+  }
+}
+
+function drawCar(c){
+  ctx.save();
+  const sx = Math.round(c.x - camera.x + W/2);
+  const sy = Math.round(c.y - camera.y + H/2);
+  ctx.translate(sx, sy);
+  ctx.rotate(c.angle);
+  // body
+  ctx.fillStyle = c.color;
+  ctx.fillRect(-c.radius-8, -c.radius, c.radius*2+16, c.radius*2);
+  // windows
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fillRect(-c.radius+2, -c.radius+2, c.radius*2-2, c.radius-4);
+  ctx.restore();
+}
+
+// start loop
+requestAnimationFrame(loop);
+
+// initial mouse lock to center look for testing
+canvas.focus();
+</script>
+</body>
+</html>
